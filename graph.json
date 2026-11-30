@@ -1,0 +1,14 @@
+{
+  "revision": "synthetic-fixture-v1",
+  "nodes": [
+    {"path": "billing.py", "tests": ["test_billing"]},
+    {"path": "checkout.py", "tests": ["test_checkout"]},
+    {"path": "web.py", "tests": ["test_web"]},
+    {"path": "mobile.py", "tests": ["test_mobile"]}
+  ],
+  "edges": [
+    {"source": "checkout.py", "target": "billing.py", "kind": "static"},
+    {"source": "web.py", "target": "checkout.py", "kind": "static"},
+    {"source": "mobile.py", "target": "billing.py", "kind": "runtime"}
+  ]
+}
