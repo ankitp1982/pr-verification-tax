@@ -7,7 +7,7 @@ import subprocess
 from pathlib import Path
 
 
-def analyze(graph, changed, runtime=False):
+def analyze(graph: dict, changed: list[str], runtime: bool = False) -> dict:
     nodes = {}
     for node in graph["nodes"]:
         path = node["path"]
@@ -48,8 +48,10 @@ def analyze(graph, changed, runtime=False):
     }
 
 
-def git_changed(repo, base, head):
-    def rev(value):
+def git_changed(
+    repo: str | Path, base: str, head: str, *, graph_revision: str | None = None
+) -> list[str]:
+    def rev(value: str) -> str:
         return subprocess.check_output(
             [
                 "git",
@@ -63,6 +65,9 @@ def git_changed(repo, base, head):
             text=True,
         ).strip()
 
+    base_sha = rev(base)
+    if graph_revision is not None and graph_revision != base_sha:
+        raise ValueError("graph revision does not match base commit")
     raw = subprocess.check_output(
         [
             "git",
@@ -72,7 +77,7 @@ def git_changed(repo, base, head):
             "--name-only",
             "--no-renames",
             "-z",
-            rev(base),
+            base_sha,
             rev(head),
             "--",
         ]
@@ -84,7 +89,7 @@ def git_changed(repo, base, head):
     ]
 
 
-def main():
+def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("graph", type=Path)
     parser.add_argument("--changed", nargs="+")
@@ -93,6 +98,7 @@ def main():
     parser.add_argument("--head", default="HEAD")
     parser.add_argument("--runtime", action="store_true")
     args = parser.parse_args()
+    graph = json.loads(args.graph.read_text())
     if args.changed is not None:
         if args.repo or args.base:
             parser.error("choose --changed or --repo/--base")
@@ -100,8 +106,12 @@ def main():
     else:
         if not args.repo or not args.base:
             parser.error("provide --changed or --repo and --base")
-        changed = git_changed(args.repo, args.base, args.head)
-    graph = json.loads(args.graph.read_text())
+        try:
+            changed = git_changed(
+                args.repo, args.base, args.head, graph_revision=graph.get("revision") or ""
+            )
+        except ValueError as error:
+            parser.error(str(error))
     print(json.dumps(analyze(graph, changed, args.runtime), indent=2))
 
 
