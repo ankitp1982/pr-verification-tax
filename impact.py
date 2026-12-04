@@ -22,18 +22,23 @@ def analyze(graph: dict, changed: list[str], runtime: bool = False) -> dict:
         if kind not in {"static", "runtime"}:
             raise ValueError(f"unknown edge kind: {kind}")
         if kind == "static" or runtime:
-            reverse[target].append((source, kind))
+            reverse[target].append(edge)
     roots = sorted(set(changed))
     unknown = [path for path in roots if path not in nodes]
     evidence = {path: [] for path in roots if path in nodes}
     queue = collections.deque(evidence)
     while queue:
         target = queue.popleft()
-        for source, kind in sorted(reverse[target]):
+        for edge in sorted(
+            reverse[target], key=lambda entry: (entry["source"], entry["kind"])
+        ):
+            source = edge["source"]
             if source not in evidence:
-                evidence[source] = evidence[target] + [
-                    {"dependent": source, "dependency": target, "kind": kind}
-                ]
+                hop = {"dependent": source, "dependency": target, "kind": edge["kind"]}
+                for field in ("line", "provenance"):
+                    if field in edge:
+                        hop[field] = edge[field]
+                evidence[source] = evidence[target] + [hop]
                 queue.append(source)
     return {
         "changed": roots,
@@ -48,45 +53,54 @@ def analyze(graph: dict, changed: list[str], runtime: bool = False) -> dict:
     }
 
 
-def git_changed(
-    repo: str | Path, base: str, head: str, *, graph_revision: str | None = None
-) -> list[str]:
-    def rev(value: str) -> str:
-        return subprocess.check_output(
-            [
-                "git",
-                "-C",
-                str(repo),
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                value + "^{commit}",
-            ],
-            text=True,
-        ).strip()
+def resolve_commit(repo: str | Path, ref: str) -> str:
+    raw = subprocess.check_output(
+        [
+            "git",
+            "-C",
+            str(repo),
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            ref + "^{commit}",
+        ],
+        stderr=subprocess.PIPE,
+    )
+    return raw.decode("ascii").strip()
 
-    base_sha = rev(base)
-    if graph_revision is not None and graph_revision != base_sha:
-        raise ValueError("graph revision does not match base commit")
+
+def changed_paths(repo: str | Path, base_commit: str, head_commit: str) -> list[str]:
     raw = subprocess.check_output(
         [
             "git",
             "-C",
             str(repo),
             "diff",
+            "--no-ext-diff",
+            "--no-textconv",
             "--name-only",
             "--no-renames",
             "-z",
-            base_sha,
-            rev(head),
+            base_commit,
+            head_commit,
             "--",
-        ]
+        ],
+        stderr=subprocess.PIPE,
     )
     return [
         part.decode("utf-8", errors="surrogateescape")
         for part in raw.split(b"\0")
         if part
     ]
+
+
+def git_changed(
+    repo: str | Path, base: str, head: str, *, graph_revision: str | None = None
+) -> list[str]:
+    base_sha = resolve_commit(repo, base)
+    if graph_revision is not None and graph_revision != base_sha:
+        raise ValueError("graph revision does not match base commit")
+    return changed_paths(repo, base_sha, resolve_commit(repo, head))
 
 
 def main() -> None:

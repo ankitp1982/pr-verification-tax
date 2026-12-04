@@ -1,10 +1,14 @@
+import io
+import json
 import pathlib
 import subprocess
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from unittest.mock import patch
 
 from impact import git_changed
-from scan import assess, extract
+from scan import assess, extract, main, resolve_commit
 
 
 class SnapshotTests(unittest.TestCase):
@@ -36,7 +40,7 @@ class SnapshotTests(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.check_output(
-            ["git", "-C", str(self.repo), *args], text=True, stderr=subprocess.STDOUT
+            ["git", "-C", str(self.repo), *args], text=True, stderr=subprocess.PIPE
         )
 
     def commit(self, msg):
@@ -51,7 +55,12 @@ class SnapshotTests(unittest.TestCase):
         )
         self.assertEqual(result["recommended_tests"], ["test_checkout.py"])
         self.assertIn(
-            {"source": "pkg/adapter.py", "target": "pkg/core.py", "kind": "static"},
+            {
+                "source": "pkg/adapter.py",
+                "target": "pkg/core.py",
+                "kind": "static",
+                "line": 1,
+            },
             self.graph["edges"],
         )
 
@@ -90,11 +99,73 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(extract(self.repo, self.base), self.graph)
 
     def test_unresolved_and_new_file(self):
-        (self.repo / "dynamic.py").write_text("__import__('billing')\n")
+        (self.repo / "dynamic.py").write_text(
+            "from importlib import import_module as load\nload('billing')\nimport absent_module\n"
+        )
         self.commit("dynamic")
         result = assess(self.repo, self.base, "HEAD", self.graph)
         self.assertIn("dynamic.py", result["unmapped_changes"])
-        self.assertTrue(extract(self.repo, "HEAD")["unknowns"])
+        self.assertEqual(
+            {
+                (item["line"], item["reason"])
+                for item in extract(self.repo, "HEAD")["unknowns"]
+                if item["path"] == "dynamic.py"
+            },
+            {(2, "dynamic import"), (3, "unresolved import")},
+        )
+        self.assertEqual(result["coverage"], "incomplete")
+
+    def test_aliased_dynamic_import_keeps_coverage_incomplete(self):
+        (self.repo / "test_loader.py").write_text(
+            "import importlib\nloader = importlib\nloader.import_module('billing')\n"
+        )
+        self.commit("loader")
+        base = self.git("rev-parse", "HEAD").strip()
+        (self.repo / "billing.py").write_text("def charge(): return 3\n")
+        self.commit("charge")
+        result = assess(self.repo, base, "HEAD", extract(self.repo, base))
+        self.assertIn(
+            {"path": "test_loader.py", "line": 3, "reason": "dynamic import"},
+            result["unknowns"],
+        )
+        self.assertEqual(result["coverage"], "incomplete")
+
+    def test_cli_keeps_base_when_ref_moves_during_extraction(self):
+        head = self.git("rev-parse", "HEAD").strip()
+        self.git("branch", "snapshot-base", self.base)
+
+        def resolve_and_move(repo: pathlib.Path, ref: str) -> str:
+            commit = resolve_commit(repo, ref)
+            if ref == "snapshot-base":
+                self.git("update-ref", "refs/heads/snapshot-base", head)
+            return commit
+
+        output = io.StringIO()
+        with (
+            patch("sys.argv", ["scan.py", str(self.repo), "snapshot-base", "HEAD"]),
+            patch("scan.resolve_commit", side_effect=resolve_and_move),
+            redirect_stdout(output),
+        ):
+            main()
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["graph_revision"], self.base)
+        self.assertEqual(result["head_revision"], head)
+        self.assertEqual(result["changed"], ["billing.py"])
+
+    def test_ref_moving_after_resolution_does_not_change_diff(self):
+        original_head = self.git("rev-parse", "HEAD").strip()
+        self.git("branch", "review", original_head)
+
+        def resolve_and_move(repo: pathlib.Path, ref: str) -> str:
+            commit = resolve_commit(repo, ref)
+            if ref == "review":
+                self.git("update-ref", "refs/heads/review", self.base)
+            return commit
+
+        with patch("scan.resolve_commit", side_effect=resolve_and_move):
+            result = assess(self.repo, self.base, "review", self.graph)
+        self.assertEqual(result["head_revision"], original_head)
+        self.assertEqual(result["changed"], ["billing.py"])
 
 
 if __name__ == "__main__":
