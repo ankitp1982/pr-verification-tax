@@ -1,6 +1,6 @@
 # PR verification tax
 
-Given a declared dependency graph and changed paths, trace reverse dependencies and list tests to inspect. Every reported path carries a witness. Unmapped changes remain visible. Static traversal and optional runtime edges can be compared against the same fixture.
+When a Python change moves or removes a module, finding downstream tests by filename can miss callers. This CLI inspects committed imports and shows the paths connecting changed files to consumers. Run it before editing to see the likely impact of a planned file change, or after editing to review a candidate against an exact commit.
 
 ## Try it on the OpenHands resume contract
 
@@ -16,20 +16,19 @@ recovers `tests/test_eval_resume_contract.py`, which loads the contract by path 
 `spec_from_file_location`. The output shows the added test and the edge that found it.
 Use `--source /path/to/local/clone` to run against a clone you already have.
 
-```sh
-python -m unittest -v
-python impact.py graph.json --changed billing.py
-python impact.py graph.json --changed billing.py --runtime
-```
-
-Edges run from a dependent to its dependency. Runtime edges are supplied explicitly. The declared graph works with explicit changed paths. In Git mode, the supplied graph revision must match the resolved base commit. Use the snapshot scanner below to build a graph from committed source.
-
-## Extract from a Git snapshot
+## Inspect a change
 
 ```sh
-python scan.py /path/to/repo HEAD~1 > graph-at-base.json
+python -m unittest discover -q
+python scan.py /path/to/repo HEAD~1 --planned billing.py
 python scan.py /path/to/repo HEAD~1 HEAD
-python scan.py /path/to/repo HEAD~1 HEAD --runtime runtime-edges.json
+python scan.py /path/to/repo HEAD~1
 ```
 
-`scan.py` reads committed Python sources rather than working-tree files. It resolves repo-root Python module imports and relative imports, and records recognized dynamic imports or parse errors as unknowns. Runtime input must declare the same base commit and use the graph's `source`, `target`, `kind: runtime` edge format. The analyzer is file-level, not a call graph: custom package roots, generated clients, reflection, non-Python code and unobserved runtime relationships can be missed. New files outside the base graph are explicitly unmapped.
+The pre-edit report includes the pinned base revision, tests suggested by the import graph, and dependencies of the planned paths. The candidate report follows each revision separately. A witness always names the commit on which its hops exist. This keeps a removed relationship on the base side and a newly added one on the candidate side. Existing references alone can also be analyzed with `python impact.py graph.json --changed billing.py`.
+
+## Include an event consumer
+
+A runtime JSON file can add edges for a particular commit. It takes a repository identifier, full revision, and edges with source, target, kind, and provenance. Each runtime edge names a declared or observed source reference. Pass `--runtime runtime-edges.json --repository example` to attach it. A declaration can explain why a consumer is in the report. An observed edge should identify the observation that produced it. Older files without a repository or provenance still work and are reported as incomplete.
+
+Dynamic imports, unresolved non-standard-library names, and unsupported changed paths remain visible. The scanner understands tracked, repository-root Python modules and does not execute repository code. A suggested test is a review lead. Run the relevant checks before trusting a change.
