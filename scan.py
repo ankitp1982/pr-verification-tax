@@ -152,54 +152,183 @@ def extract(repo: str | Path, ref: str) -> dict:
     return extract_snapshot(repo, resolve_commit(repo, ref))
 
 
-def assess(
-    repo: str | Path, base: str, head: str, graph: dict, runtime: dict | None = None
+def snapshot_report(
+    graph: dict, paths: list[str], runtime: dict | None, repository: str | None
 ) -> dict:
-    return _assess_snapshot(
-        repo, resolve_commit(repo, base), resolve_commit(repo, head), graph, runtime
-    )
-
-
-def _assess_snapshot(
-    repo: str | Path, sha: str, head_commit: str, graph: dict, runtime: dict | None
-) -> dict:
-    if graph.get("revision") != sha:
-        raise ValueError("graph revision does not match base commit")
-    if runtime is not None:
-        if runtime.get("revision") != sha:
-            raise ValueError("runtime edges do not match base commit")
-        if any(e.get("kind") != "runtime" for e in runtime["edges"]):
-            raise ValueError("runtime input may only supply runtime edges")
-        graph = {**graph, "edges": graph["edges"] + runtime["edges"]}
-    result = analyze(graph, changed_paths(repo, sha, head_commit), runtime is not None)
-    result["head_revision"] = head_commit
-    result["unknowns"] = graph.get("unknowns", [])
-    if result["unknowns"]:
+    unknowns = [*graph.get("unknowns", [])]
+    if runtime:
+        declared_repository = runtime.get("repository")
+        if declared_repository is not None and repository is None:
+            raise ValueError("repository-bound runtime input requires an expected repository")
+        if repository is not None and declared_repository != repository:
+            raise ValueError("runtime edges do not match repository")
+        edges = runtime.get("edges")
+        if not isinstance(edges, list):
+            raise ValueError("runtime input requires an edges list")
+        for edge in edges:
+            if not isinstance(edge, dict) or edge.get("kind") != "runtime":
+                raise ValueError("runtime input may only supply runtime edges")
+            if declared_repository is None:
+                unknowns.append(
+                    {"path": edge["source"], "reason": "legacy runtime edge without repository"}
+                )
+            provenance = edge.get("provenance")
+            if provenance is None and repository is None:
+                unknowns.append(
+                    {
+                        "path": edge["source"],
+                        "reason": "legacy runtime edge without provenance",
+                    }
+                )
+            elif (
+                not isinstance(provenance, dict)
+                or provenance.get("kind") not in {"declared", "observed"}
+                or not isinstance(provenance.get("reference"), str)
+                or not provenance["reference"].strip()
+            ):
+                raise ValueError(
+                    "runtime edge requires a declared or observed source reference"
+                )
+        graph = {**graph, "edges": [*graph["edges"], *edges]}
+    result = analyze(graph, paths, runtime is not None)
+    result["unknowns"] = unknowns
+    selected = set(paths)
+    result["direct_dependencies"] = [
+        edge for edge in graph["edges"] if edge["source"] in selected
+    ]
+    if unknowns:
         result["coverage"] = "incomplete"
     return result
 
 
+def assess(
+    repo: str | Path,
+    base: str,
+    head: str,
+    graph: dict,
+    runtime: dict | None = None,
+    *,
+    repository: str | None = None,
+) -> dict:
+    return _assess_snapshot(
+        repo, resolve_commit(repo, base), resolve_commit(repo, head), graph, runtime,
+        repository=repository,
+    )
+
+
+def _assess_snapshot(
+    repo: str | Path,
+    base_commit: str,
+    head_commit: str,
+    graph: dict,
+    runtime: dict | None,
+    *,
+    repository: str | None,
+) -> dict:
+    if graph.get("revision") != base_commit:
+        raise ValueError("graph revision does not match base commit")
+    if runtime is not None and runtime.get("revision") not in {
+        base_commit,
+        head_commit,
+    }:
+        raise ValueError("runtime edges do not match base or candidate commit")
+
+    changed = changed_paths(repo, base_commit, head_commit)
+    snapshots = {"base": graph}
+    if head_commit != base_commit:
+        snapshots["candidate"] = extract_snapshot(repo, head_commit)
+    affected = {}
+    tests = set()
+    unmapped = set(changed)
+    unknowns = []
+    direct_dependencies = []
+    for label, snapshot in snapshots.items():
+        commit = snapshot["revision"]
+        attached = (
+            runtime if runtime is not None and runtime["revision"] == commit else None
+        )
+        paths = sorted(set(changed) & {node["path"] for node in snapshot["nodes"]})
+        unmapped.difference_update(paths)
+        report = snapshot_report(snapshot, paths, attached, repository)
+        tests.update(report["recommended_tests"])
+        unknowns.extend(
+            {**finding, "revision": commit} for finding in report["unknowns"]
+        )
+        direct_dependencies.extend(
+            {**edge, "snapshot": label, "revision": commit}
+            for edge in report["direct_dependencies"]
+        )
+        for item in report["affected"]:
+            combined = affected.setdefault(item["path"], {**item, "witnesses": []})
+            combined["witnesses"].append(
+                {"snapshot": label, "revision": commit, "steps": item["witness"]}
+            )
+
+    return {
+        "phase": "candidate",
+        "changed": changed,
+        "affected": [affected[path] for path in sorted(affected)],
+        "recommended_tests": sorted(tests),
+        "unmapped_changes": sorted(unmapped),
+        "mode": "static+runtime" if runtime is not None else "static",
+        "graph_revision": base_commit,
+        "head_revision": head_commit,
+        "coverage": "incomplete" if unmapped or unknowns else "declared_edges_only",
+        "unknowns": unknowns,
+        "direct_dependencies": direct_dependencies,
+    }
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("repo")
+    parser.add_argument("repo", type=Path)
     parser.add_argument("base")
     parser.add_argument("head", nargs="?")
+    parser.add_argument("--planned", action="append", metavar="PATH")
     parser.add_argument("--runtime", type=Path)
+    parser.add_argument(
+        "--repository", help="Repository identifier declared by the runtime input"
+    )
     args = parser.parse_args()
-    base = resolve_commit(args.repo, args.base)
-    head = resolve_commit(args.repo, args.head) if args.head else None
-    graph = extract_snapshot(args.repo, base)
-    if head:
-        graph = _assess_snapshot(
-            args.repo,
-            base,
-            head,
-            graph,
-            json.loads(args.runtime.read_text()) if args.runtime else None,
-        )
-    elif args.runtime:
-        parser.error("--runtime requires a candidate revision")
-    print(json.dumps(graph, indent=2))
+    if args.head and args.planned:
+        parser.error("choose a candidate revision or --planned paths")
+    if args.runtime and not (args.head or args.planned):
+        parser.error("--runtime requires a candidate revision or --planned paths")
+
+    try:
+        base_commit = resolve_commit(args.repo, args.base)
+        head_commit = resolve_commit(args.repo, args.head) if args.head else None
+        graph = extract_snapshot(args.repo, base_commit)
+        runtime = json.loads(args.runtime.read_text()) if args.runtime else None
+        if args.runtime and not isinstance(runtime, dict):
+            raise ValueError("runtime input must be a JSON object")
+        if head_commit:
+            result = _assess_snapshot(
+                args.repo,
+                base_commit,
+                head_commit,
+                graph,
+                runtime,
+                repository=args.repository,
+            )
+        elif args.planned:
+            if runtime is not None and runtime.get("revision") != base_commit:
+                raise ValueError("pre-edit runtime edges must match base commit")
+            result = {
+                "phase": "pre-edit",
+                **snapshot_report(graph, args.planned, runtime, args.repository),
+            }
+        else:
+            result = graph
+    except (
+        OSError,
+        subprocess.CalledProcessError,
+        ValueError,
+        KeyError,
+        TypeError,
+    ) as exc:
+        parser.exit(2, f"scan: {exc}\n")
+    print(json.dumps(result, indent=2))
 
 
 if __name__ == "__main__":

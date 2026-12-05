@@ -53,11 +53,15 @@ def main():
         )
 
         graph = extract(str(repo), BASE)
-        edge = {"source": TEST, "target": CONTRACT, "kind": "runtime"}
+        edge = {
+            "source": TEST,
+            "target": CONTRACT,
+            "kind": "runtime",
+            "provenance": {"kind": "declared", "reference": f"{TEST} at {BASE}"},
+        }
         before = assess(str(repo), BASE, head, graph)
-        after = assess(
-            str(repo), BASE, head, graph, {"revision": BASE, "edges": [edge]}
-        )
+        overlay = {"repository": SOURCE, "revision": BASE, "edges": [edge]}
+        after = assess(str(repo), BASE, head, graph, overlay, repository=SOURCE)
         added = set(after["recommended_tests"]) - set(before["recommended_tests"])
         witness = next(
             (item["witness"] for item in after["affected"] if item["path"] == TEST), []
