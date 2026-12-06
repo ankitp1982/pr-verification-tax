@@ -137,7 +137,15 @@ class SnapshotTests(unittest.TestCase):
         (self.repo / "billing.py").write_text("def charge(): return 3\n")
         (self.repo / "consumer.py").write_text("import relay\n")
         self.commit("replace relay dependency and add consumer")
-        result = assess(self.repo, base, "HEAD", graph)
+        # Isolate the impact of billing from the changes used to construct the two graphs.
+        with patch("scan.changed_paths", return_value=["billing.py"]):
+            result = assess(self.repo, base, "HEAD", graph)
+        affected = {item["path"]: item for item in result["affected"]}
+        self.assertNotIn("consumer.py", affected)
+        self.assertEqual(
+            [(w["snapshot"], w["revision"]) for w in affected["relay.py"]["witnesses"]],
+            [("base", base)],
+        )
         graph_by_sha = {
             sha: extract(self.repo, sha) for sha in [base, result["head_revision"]]
         }
